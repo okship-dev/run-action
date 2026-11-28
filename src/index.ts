@@ -2,13 +2,15 @@ import * as core from "@actions/core";
 import pkg from "../package.json";
 
 // ── Timing constants ──────────────────────────────────────────
-const OVERALL_TIMEOUT_MS = 30 * 60 * 1000;   // 30 min total budget, trigger included
+// The whole budget, trigger included, is the timeout-minutes input (default 30).
+const DEFAULT_TIMEOUT_MINUTES = 30;
+const MAX_TIMEOUT_MINUTES = 360;              // GitHub's own limit on one job
 const INITIAL_POLL_MS = 10 * 1000;            // first sleep before poll 1
 const MAX_POLL_MS = 60 * 1000;                // backoff cap
 const TRIGGER_TIMEOUT_MS = 30 * 1000;         // POST /api/runs timeout
-const POLL_TIMEOUT_MS = 15 * 1000;            // GET /status timeout
-// Every sleep and every request timeout is clamped to what is left of
-// OVERALL_TIMEOUT_MS, and the deadline is rechecked before every request.
+const POLL_TIMEOUT_MS = 15 * 1000;            // GET /api/runs/<id> timeout
+// Every sleep and every request timeout is clamped to what is left of the
+// budget, and the deadline is rechecked before every request.
 
 // ── Admission-busy retry (POST /api/runs answering 503 admission_busy) ──
 // OKShip answers 503 { error: "admission_busy" } with Retry-After when another
@@ -44,14 +46,25 @@ interface TriggerResponse {
   warning?: string;
 }
 
-interface StatusResponse {
-  id: string;
-  status: string;
-  complete: boolean;
-  // Absent while the run is in flight, and absent on a finished run whose
-  // verdict OKShip is withholding (held or quarantined).
-  overall_result?: string | null;
+// GET /api/runs/<id>, OKShip's REST read API (lib/api-read/handlers.ts in the
+// OKShip repo). Every field is a { value, provenance } fact; only the ones the
+// action reads are typed here. overall_result and scenarios are ABSENT, not
+// null, for a run whose verdict OKShip is withholding (held or quarantined):
+// the missing key is the only signal, and it names neither state.
+interface Fact<T> {
+  value: T;
 }
+
+interface ReadRun {
+  status: Fact<string>;
+  overall_result?: Fact<string | null>;
+  scenarios?: Array<{ label?: Fact<string>; result: Fact<string> }>;
+}
+
+const TERMINAL_STATUSES = new Set(["complete", "failed", "cancelled"]);
+
+// A scenario's own verdict (OKShip's Outcome enum).
+const OUTCOMES = ["pass", "fail", "ambiguous"] as const;
 
 // ── Secret redaction ──────────────────────────────────────────
 // The API key is registered with core.setSecret as soon as it is read, so the
@@ -205,8 +218,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 class BudgetExhausted extends Error {
-  constructor() {
-    super("The 30-minute budget ran out before OKShip accepted the run.");
+  constructor(minutes: number) {
+    super(`The ${minutes}-minute budget ran out before OKShip accepted the run.`);
     this.name = "BudgetExhausted";
   }
 }
@@ -217,10 +230,11 @@ async function triggerRun(
   body: unknown,
   headers: Record<string, string>,
   deadline: number,
+  minutes: number,
 ): Promise<TriggerResponse> {
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new BudgetExhausted();
+    if (remaining <= 0) throw new BudgetExhausted(minutes);
     try {
       return await postJson<TriggerResponse>(
         url,
@@ -241,18 +255,51 @@ async function triggerRun(
   }
 }
 
+// ── Inputs ────────────────────────────────────────────────────
+class InputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InputError";
+  }
+}
+
+// "true" or "false" (any case), or empty for the default. Anything else is
+// refused BEFORE the run is started, so a typo never silently picks a mode.
+function booleanInput(name: string, fallback: boolean): boolean {
+  const raw = core.getInput(name).trim();
+  if (raw === "") return fallback;
+  if (/^true$/i.test(raw)) return true;
+  if (/^false$/i.test(raw)) return false;
+  throw new InputError(`The ${name} input must be true or false, not '${raw}'. No run was started.`);
+}
+
+function timeoutMinutesInput(): number {
+  const raw = core.getInput("timeout-minutes").trim();
+  if (raw === "") return DEFAULT_TIMEOUT_MINUTES;
+  const n = /^[0-9]+$/.test(raw) ? Number(raw) : NaN;
+  if (!(n >= 1 && n <= MAX_TIMEOUT_MINUTES)) {
+    throw new InputError(
+      `The timeout-minutes input must be a whole number from 1 to ${MAX_TIMEOUT_MINUTES}, not '${raw}'. No run was started.`,
+    );
+  }
+  return n;
+}
+
 // ── Main ──────────────────────────────────────────────────────
 async function run(): Promise<void> {
   const startedAt = Date.now();
-  const deadline = startedAt + OVERALL_TIMEOUT_MS;
 
   const apiKey = core.getInput("api_key", { required: true });
   addSecret(apiKey);
   const appId = core.getInput("app_id", { required: true });
   const scenariosRaw = core.getInput("scenarios");
-  const waitForCompletion = core.getInput("wait_for_completion") !== "false";
+  // OPT-IN (OKShip ruling 123 / C1): off, the step only starts the run.
+  const wait = booleanInput("wait", false);
+  const failOnNotSure = booleanInput("fail-on-not-sure", false);
+  const timeoutMinutes = timeoutMinutesInput();
   const apiBaseRaw = core.getInput("okship_api_base") || DEFAULT_API_BASE;
   const apiBase = apiBaseRaw.replace(/\/+$/, "");
+  const deadline = startedAt + timeoutMinutes * 60 * 1000;
 
   const triggerBody: Record<string, unknown> = { app_id: appId };
   if (scenariosRaw) {
@@ -267,6 +314,7 @@ async function run(): Promise<void> {
     triggerBody,
     { "X-API-Key": apiKey, "User-Agent": USER_AGENT },
     deadline,
+    timeoutMinutes,
   );
 
   const runUrl = `${apiBase}/dashboard/runs/${trigger.run_id}`;
@@ -280,14 +328,12 @@ async function run(): Promise<void> {
     return;
   }
 
-  if (!waitForCompletion) {
-    log.info(
-      `Run ${trigger.run_id} enqueued. Skipping poll (wait_for_completion=false).`,
-    );
+  if (!wait) {
+    log.info(`Run ${trigger.run_id} started. Not waiting for the result (wait is off). Run: ${runUrl}`);
     return;
   }
 
-  log.info(`Run ${trigger.run_id} enqueued. Polling for completion...`);
+  log.info(`Run ${trigger.run_id} started. Waiting up to ${timeoutMinutes} minutes for the result...`);
   let nextDelayMs = INITIAL_POLL_MS;
 
   for (;;) {
@@ -298,16 +344,17 @@ async function run(): Promise<void> {
     remaining = deadline - Date.now();
     if (remaining <= 0) break;
 
-    let status: StatusResponse;
+    let read: ReadRun;
     try {
-      status = await getJson<StatusResponse>(
-        `${apiBase}/api/runs/${trigger.run_id}/status`,
-        { "User-Agent": USER_AGENT },
+      read = await getJson<ReadRun>(
+        `${apiBase}/api/runs/${trigger.run_id}`,
+        { "X-API-Key": apiKey, "User-Agent": USER_AGENT },
         Math.min(POLL_TIMEOUT_MS, remaining),
       );
     } catch (err) {
-      if (err instanceof HttpError && err.status === 404) {
-        log.fail(`Run ${trigger.run_id} not found during poll.`);
+      const refusal = readRefusal(err, apiBase, trigger.run_id);
+      if (refusal !== null) {
+        log.fail(refusal);
         return;
       }
       log.info(
@@ -317,66 +364,122 @@ async function run(): Promise<void> {
       continue;
     }
 
-    if (status.complete) {
-      reportFinished(trigger.run_id, runUrl, status);
-      return;
-    }
-
-    log.info(
-      `Run ${trigger.run_id} status: ${status.status}. Continuing poll.`,
-    );
-    nextDelayMs = Math.min(nextDelayMs * 2, MAX_POLL_MS);
-  }
-
-  log.warning(
-    `Polling timeout reached after 30 minutes. Run ${trigger.run_id} is still in flight. ` +
-      `Check the OKShip dashboard at ${runUrl} for completion.`,
-  );
-}
-
-// A finished run (status complete, failed or cancelled). OKShip's status route
-// returns overall_result for every finished run EXCEPT one whose verdict it is
-// withholding: that run still reports its real status and complete: true, with
-// overall_result left out. Held and quarantined runs look identical here, so
-// the message names neither. A run only reaches status 'complete' with a verdict
-// computed, so 'complete' with none means the verdict is being withheld.
-function reportFinished(runId: string, runUrl: string, status: StatusResponse): void {
-  const result = status.overall_result;
-
-  if (result != null) {
-    if (!isVerdict(result)) {
+    const status = read?.status?.value;
+    if (typeof status !== "string") {
       log.fail(
-        `Run ${runId} finished with verdict '${result}', which this version of the action does not recognise. ` +
+        `OKShip's answer for run ${trigger.run_id} has no status, which this version of the action does not recognise. ` +
           `Update okship-dev/run-action. Run: ${runUrl}`,
       );
       return;
     }
-    core.setOutput("verdict", result);
-    log.info(`Run ${runId} complete. Verdict: ${result}.`);
+    if (TERMINAL_STATUSES.has(status)) {
+      reportFinished(trigger.run_id, runUrl, read, failOnNotSure);
+      return;
+    }
+
+    log.info(`Run ${trigger.run_id} status: ${status}. Continuing poll.`);
+    nextDelayMs = Math.min(nextDelayMs * 2, MAX_POLL_MS);
+  }
+
+  // A timeout ALWAYS fails the job (ruling C1), whatever fail-on-not-sure says.
+  log.fail(`No answer from OKShip within ${timeoutMinutes} minutes. The run keeps going: ${runUrl}`);
+}
+
+// A poll answer that ends the wait at once, or null for one worth retrying
+// (5xx, 429, a dropped connection, a timed-out request).
+function readRefusal(err: unknown, apiBase: string, runId: string): string | null {
+  if (!(err instanceof HttpError)) return null;
+  if (err.status >= 500 || err.status === 429) return null;
+  const code =
+    typeof err.body === "object" && err.body !== null
+      ? (err.body as { error?: unknown }).error
+      : undefined;
+  if (err.status === 404) {
+    // OKShip's run_not_found carries a body. With API_READ_ENABLED off the
+    // route answers 404 with an EMPTY body, before authentication, as if it did
+    // not exist; any other 404 (an HTML page from an older deployment) means
+    // the same: there is no read API to wait on.
+    if (code === "run_not_found") return `Run ${runId} not found during poll.`;
+    return `Waiting for the result needs OKShip's read API, which is off on ${apiBase}. The run was started; turn wait off, or ask OKShip to turn the read API on.`;
+  }
+  const message =
+    typeof err.body === "object" && err.body !== null
+      ? (err.body as { message?: unknown }).message
+      : undefined;
+  const why = typeof code === "string" ? code : String(err.status);
+  return `OKShip refused to read the run (${why})${typeof message === "string" ? `: ${message}` : "."} The run was started; waiting for its result needs a key with the Read scope.`;
+}
+
+// A finished run (status complete, failed or cancelled).
+//
+// THE VERDICT IS READ FROM THE SCENARIOS, NOT FROM overall_result. OKShip's
+// overall_result is the one outcome every scenario shares and otherwise "mixed",
+// so a run with 36 passes and one fail is "mixed". The rule (ruling C1):
+//   - any scenario fail                  -> the job fails;
+//   - otherwise any scenario not sure    -> a warning, or a failure with fail-on-not-sure;
+//   - otherwise every scenario passed    -> the job passes.
+// NO VERDICT AT ALL is treated like not sure (OKShip plan s139, R123.4): a run
+// that failed or was cancelled before it could check, a withheld run (held or
+// quarantined: the scenarios key is absent), and a complete run with no results.
+function reportFinished(runId: string, runUrl: string, read: ReadRun, failOnNotSure: boolean): void {
+  const overall = read.overall_result?.value;
+  if (overall != null) {
+    if (!isVerdict(overall)) {
+      log.fail(
+        `Run ${runId} finished with verdict '${overall}', which this version of the action does not recognise. ` +
+          `Update okship-dev/run-action. Run: ${runUrl}`,
+      );
+      return;
+    }
+    core.setOutput("verdict", overall);
+  }
+
+  const noVerdict = (message: string) => (failOnNotSure ? log.fail(message) : log.warning(message));
+  const status = read.status.value;
+
+  if (status !== "complete") {
+    noVerdict(`OKShip couldn't finish this run (${status}), so there is no result. Run: ${runUrl}`);
+    return;
+  }
+  if (!Array.isArray(read.scenarios)) {
+    noVerdict(`OKShip is withholding this run's result. Open the run to see why: ${runUrl}`);
+    return;
+  }
+  if (read.scenarios.length === 0) {
+    noVerdict(`This run finished with no scenario results. Run: ${runUrl}`);
     return;
   }
 
-  switch (status.status) {
-    case "complete":
-      log.warning(
-        `OKShip is withholding this run's verdict, so no verdict is set. Open the run to see why: ${runUrl}`,
-      );
-      return;
-    case "failed":
-      log.warning(
-        `Run ${runId} failed before OKShip returned a verdict, so no verdict is set. Open the run: ${runUrl}`,
-      );
-      return;
-    case "cancelled":
-      log.warning(
-        `Run ${runId} was cancelled before OKShip returned a verdict, so no verdict is set. Open the run: ${runUrl}`,
-      );
-      return;
-    default:
-      log.warning(
-        `Run ${runId} finished with status '${status.status}' and no verdict. Open the run: ${runUrl}`,
-      );
+  const total = read.scenarios.length;
+  const named = (outcome: string) =>
+    read.scenarios!
+      .filter((sc) => sc.result?.value === outcome)
+      .map((sc) => sc.label?.value ?? "(no label)");
+  const unknown = read.scenarios
+    .map((sc) => sc.result?.value)
+    .filter((v) => !(OUTCOMES as readonly unknown[]).includes(v));
+  if (unknown.length > 0) {
+    log.fail(
+      `Run ${runId} has a scenario result '${String(unknown[0])}', which this version of the action does not recognise. ` +
+        `Update okship-dev/run-action. Run: ${runUrl}`,
+    );
+    return;
   }
+
+  const failed = named("fail");
+  const unsure = named("ambiguous");
+  if (failed.length > 0) {
+    log.info(`Didn't work: ${failed.join(", ")}`);
+    if (unsure.length > 0) log.info(`Not sure: ${unsure.join(", ")}`);
+    log.fail(`${failed.length} of ${total} scenarios didn't work. Run: ${runUrl}`);
+    return;
+  }
+  if (unsure.length > 0) {
+    log.info(`Not sure: ${unsure.join(", ")}`);
+    noVerdict(`${unsure.length} of ${total} scenarios came back not sure. Run: ${runUrl}`);
+    return;
+  }
+  log.info(`All ${total} scenarios worked. Run: ${runUrl}`);
 }
 
 run().catch((err) => {

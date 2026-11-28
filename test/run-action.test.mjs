@@ -46,7 +46,7 @@ async function mockOkship(script) {
       let r;
       if (req.method === "POST" && req.url === "/api/runs") {
         r = script.post[Math.min(posts++, script.post.length - 1)];
-      } else if (req.method === "GET" && req.url === `/api/runs/${RUN_ID}/status`) {
+      } else if (req.method === "GET" && req.url === `/api/runs/${RUN_ID}`) {
         // A function poll is called with the action's own elapsed time, from
         // the x-fake-elapsed header test/fast-clock.cjs adds.
         r =
@@ -60,8 +60,15 @@ async function mockOkship(script) {
         req.socket.destroy();
         return;
       }
+      // `raw` is sent verbatim (null = an empty body, as OKShip's read API
+      // answers when API_READ_ENABLED is off); otherwise `body` as JSON.
       const answer = () => {
         if (res.destroyed) return;
+        if ("raw" in r) {
+          res.writeHead(r.status, r.headers ?? {});
+          res.end(r.raw ?? undefined);
+          return;
+        }
         res.writeHead(r.status, { "content-type": "application/json", ...(r.headers ?? {}) });
         res.end(JSON.stringify(r.body));
       };
@@ -91,7 +98,7 @@ function runAction({ base, apiKey = API_KEY, extraEnv = {}, nodeArgs = [] }) {
     GITHUB_OUTPUT: outputFile,
     INPUT_API_KEY: apiKey,
     INPUT_APP_ID: APP_ID,
-    INPUT_WAIT_FOR_COMPLETION: "true",
+    INPUT_WAIT: "true",
     ...(base ? { INPUT_OKSHIP_API_BASE: base } : {}),
     ...extraEnv,
   };
@@ -149,71 +156,202 @@ function assertNoKey(r, key = API_KEY) {
   }
 }
 
-const terminal = (overall_result) => ({
-  status: 200,
-  body: { id: RUN_ID, status: "complete", complete: true, overall_result },
-});
+// The REST read API's run (AgentRun): every field a { value, provenance } fact.
+const fact = (value, provenance = "runner") => ({ value, provenance });
+const readRun = (status, extra = {}) => ({ status: 200, body: { id: fact(RUN_ID), status: fact(status), ...extra } });
+const inFlightRun = (status = "pass1_running") => readRun(status);
+// A finished run with these scenario outcomes. overall_result is the one value
+// they share, otherwise "mixed", as OKShip computes it.
+const finished = (...outcomes) =>
+  readRun("complete", {
+    overall_result: fact(outcomes.every((o) => o === outcomes[0]) ? outcomes[0] : "mixed", "model"),
+    scenarios: outcomes.map((o, i) => ({ label: fact(`Scenario ${i + 1}`, "customer"), result: fact(o, "model") })),
+  });
+
 
 describe("okship run-action", { concurrency: true }, () => {
-  for (const verdict of ["pass", "fail", "mixed", "ambiguous"]) {
-    check(`verdict ${verdict} sets the verdict output`, async () => {
-      const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [terminal(verdict)] });
+  // ── The waiting mode (OKShip ruling C1) ──
+  // One helper: start, poll once (or as scripted), and return the result.
+  async function waitRun(poll, extraEnv = {}) {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll });
+    try {
+      const r = await runAction({ base: ok.base, extraEnv });
+      return { r, ok, gets: ok.requests.filter((q) => q.method === "GET") };
+    } finally {
+      await ok.close();
+    }
+  }
+
+  check("PASS: every scenario worked -> exit 0, verdict pass, the poll reads GET /api/runs/<id> with the key", async () => {
+    const { r, gets } = await waitRun([inFlightRun(), finished("pass", "pass")]);
+    assert.equal(r.code, 0, r.stdout);
+    assert.equal(r.outputs.verdict, "pass");
+    assert.equal(r.outputs.run_id, RUN_ID);
+    assert.match(r.outputs.run_url, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/dashboard/runs/${RUN_ID}$`));
+    assert.match(r.stdout, /All 2 scenarios worked\. Run: http/);
+    assert.doesNotMatch(r.stdout, /::(warning|error)::/);
+    assert.equal(gets.length, 2);
+    for (const g of gets) {
+      assert.equal(g.url, `/api/runs/${RUN_ID}`);
+      assert.equal(g.headers["x-api-key"], API_KEY, "the poll did not send the action's own key");
+    }
+    assert.match(r.stdoutOnly, /^::add-mask::/m, "core.setSecret was not called");
+    assertNoKey(r);
+  });
+
+  check("FAIL: one scenario didn't work (overall mixed) -> the job fails, naming it", async () => {
+    const { r } = await waitRun([finished("pass", "fail", "ambiguous")]);
+    assert.equal(r.code, 1, r.stdout);
+    assert.equal(r.outputs.verdict, "mixed");
+    assert.match(r.stdout, /Didn't work: Scenario 2/);
+    assert.match(r.stdout, /Not sure: Scenario 3/);
+    assert.match(r.stdout, /::error::1 of 3 scenarios didn't work\. Run: http/);
+    assertNoKey(r);
+  });
+
+  check("FAIL: a fail fails the job even with fail-on-not-sure false", async () => {
+    const { r } = await waitRun([finished("fail", "fail")], { "INPUT_FAIL-ON-NOT-SURE": "false" });
+    assert.equal(r.code, 1, r.stdout);
+    assert.equal(r.outputs.verdict, "fail");
+    assert.match(r.stdout, /::error::2 of 2 scenarios didn't work/);
+  });
+
+  check("NOT SURE: default -> a warning, and the job passes", async () => {
+    const { r } = await waitRun([finished("pass", "ambiguous")]);
+    assert.equal(r.code, 0, r.stdout);
+    assert.equal(r.outputs.verdict, "mixed");
+    assert.match(r.stdout, /::warning::1 of 2 scenarios came back not sure\. Run: http/);
+    assert.doesNotMatch(r.stdout, /::error::/);
+  });
+
+  check("NOT SURE: fail-on-not-sure true -> the job fails", async () => {
+    const { r } = await waitRun([finished("ambiguous", "ambiguous")], { "INPUT_FAIL-ON-NOT-SURE": "true" });
+    assert.equal(r.code, 1, r.stdout);
+    assert.equal(r.outputs.verdict, "ambiguous");
+    assert.match(r.stdout, /::error::2 of 2 scenarios came back not sure/);
+  });
+
+  for (const [label, poll] of [
+    ["withheld (scenarios and overall_result absent)", readRun("complete")],
+    ["failed before a result", readRun("failed", { overall_result: fact(null, "model") })],
+    ["cancelled", readRun("cancelled", { overall_result: fact(null, "model") })],
+    ["complete with no scenario results", readRun("complete", { overall_result: fact(null, "model"), scenarios: [] })],
+  ]) {
+    check(`NO RESULT, ${label}: a warning and exit 0 by default; exit 1 with fail-on-not-sure`, async () => {
+      const off = await waitRun([poll]);
+      assert.equal(off.r.code, 0, off.r.stdout);
+      assert.equal(off.r.outputs.verdict, undefined);
+      assert.match(off.r.stdout, /::warning::/);
+      assert.doesNotMatch(off.r.stdout, /::error::/);
+      const on = await waitRun([poll], { "INPUT_FAIL-ON-NOT-SURE": "true" });
+      assert.equal(on.r.code, 1, on.r.stdout);
+      assert.match(on.r.stdout, /::error::/);
+    });
+  }
+
+  check("withheld run: the message names neither held nor quarantined", async () => {
+    const { r } = await waitRun([inFlightRun("pass2_running"), readRun("complete")]);
+    assert.match(r.stdout, /::warning::OKShip is withholding this run's result\. Open the run to see why: http/);
+    assert.doesNotMatch(r.stdout, /held|quarantin/i);
+  });
+
+  check("an unrecognised scenario result fails the job", async () => {
+    const { r } = await waitRun([finished("pass", "skipped")]);
+    assert.equal(r.code, 1, r.stdout);
+    assert.match(r.stdout, /::error::Run .* has a scenario result 'skipped', which this version of the action does not recognise/);
+  });
+
+  for (const [label, poll] of [
+    ["an empty body (API_READ_ENABLED off)", { status: 404, raw: null }],
+    ["an HTML page", { status: 404, raw: "<!DOCTYPE html><title>404</title>", headers: { "content-type": "text/html" } }],
+  ]) {
+    check(`READ API OFF, 404 with ${label}: fails at once with the read-API message, one poll, no retries`, async () => {
+      const { r, gets } = await waitRun([poll]);
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /::error::Waiting for the result needs OKShip's read API, which is off on http/);
+      assert.equal(gets.length, 1, `polled ${gets.length} times`);
+      assert.equal(r.outputs.run_id, RUN_ID, "run_id must be set: the run was started");
+      assertNoKey(r);
+    });
+  }
+
+  check("a key without the Read scope (403 insufficient_scope) fails at once, quoting OKShip's message", async () => {
+    const { r, gets } = await waitRun([
+      { status: 403, body: { error: "insufficient_scope", required: "read", granted: ["run"], message: "This key can't read." } },
+    ]);
+    assert.equal(r.code, 1, r.stdout);
+    assert.match(r.stdout, /::error::OKShip refused to read the run \(insufficient_scope\): This key can't read\. The run was started; waiting for its result needs a key with the Read scope\./);
+    assert.equal(gets.length, 1);
+    assertNoKey(r);
+  });
+
+  check("a 500 on a poll is retried, then the result is read", async () => {
+    const { r, gets } = await waitRun([{ status: 500, body: { error: "internal" } }, finished("pass")]);
+    assert.equal(r.code, 0, r.stdout);
+    assert.equal(gets.length, 2);
+    assert.match(r.stdout, /Poll attempt failed \(GET .* returned 500: internal\); retrying\./);
+  });
+
+  check("WAIT OFF (the default): starts the run and finishes, with no poll", async () => {
+    for (const value of [undefined, "false", "FALSE"]) {
+      const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [finished("fail")] });
       try {
-        const r = await runAction({ base: ok.base });
+        const env = value === undefined ? { INPUT_WAIT: "" } : { INPUT_WAIT: value };
+        const r = await runAction({ base: ok.base, extraEnv: env });
         assert.equal(r.code, 0, r.stdout);
-        assert.equal(r.outputs.verdict, verdict);
+        assert.equal(ok.requests.filter((q) => q.method === "GET").length, 0, `wait=${value} polled`);
         assert.equal(r.outputs.run_id, RUN_ID);
-        assert.equal(r.outputs.run_url, `${ok.base}/dashboard/runs/${RUN_ID}`);
-        assert.match(r.stdoutOnly, /^::add-mask::/m, "core.setSecret was not called");
-        assertNoKey(r);
+        assert.match(r.stdout, /Not waiting for the result \(wait is off\)/);
+      } finally {
+        await ok.close();
+      }
+    }
+  });
+
+  for (const [name, value, pattern] of [
+    ["INPUT_WAIT", "yes", /::error::The wait input must be true or false, not 'yes'\. No run was started\./],
+    ["INPUT_FAIL-ON-NOT-SURE", "1", /::error::The fail-on-not-sure input must be true or false, not '1'\. No run was started\./],
+    ["INPUT_TIMEOUT-MINUTES", "0", /::error::The timeout-minutes input must be a whole number from 1 to 360, not '0'\. No run was started\./],
+    ["INPUT_TIMEOUT-MINUTES", "361", /::error::The timeout-minutes input must be a whole number from 1 to 360, not '361'/],
+    ["INPUT_TIMEOUT-MINUTES", "1.5", /::error::The timeout-minutes input must be a whole number/],
+  ]) {
+    check(`a bad input (${name}=${value}) is refused before any run is started`, async () => {
+      const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [finished("pass")] });
+      try {
+        const r = await runAction({ base: ok.base, extraEnv: { [name]: value } });
+        assert.equal(r.code, 1, r.stdout);
+        assert.match(r.stdout, pattern);
+        assert.equal(ok.requests.length, 0, "a request was made");
       } finally {
         await ok.close();
       }
     });
   }
 
-  check("withheld run: polls through in-flight, stops on complete with no verdict, warns, sets no verdict", async () => {
-    const ok = await mockOkship({
-      post: [{ status: 202, body: accepted }],
-      poll: [
-        { status: 200, body: { id: RUN_ID, status: "pass2_running", complete: false } },
-        // What OKShip's status route returns for a finished, withheld run.
-        { status: 200, body: { id: RUN_ID, status: "complete", complete: true } },
-      ],
-    });
+  check("TIMEOUT: timeout-minutes 2 fails the job at 2 minutes on the action's clock", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [inFlightRun()] });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "okship-run-action-clock-"));
+    const record = path.join(dir, "requests");
     try {
-      const r = await runAction({ base: ok.base });
-      assert.equal(r.code, 0, r.stdout);
-      assert.equal(r.outputs.verdict, undefined);
-      assert.match(
-        r.stdout,
-        /::warning::OKShip is withholding this run's verdict, so no verdict is set\. Open the run to see why: http/,
-      );
-      assert.equal(ok.requests.filter((q) => q.method === "GET").length, 2);
-      assertNoKey(r);
+      const r = await runAction({
+        base: ok.base,
+        nodeArgs: ["--require", FAST_CLOCK],
+        extraEnv: { FETCH_RECORD_PATH: record, "INPUT_TIMEOUT-MINUTES": "2", "INPUT_FAIL-ON-NOT-SURE": "false" },
+      });
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /::error::No answer from OKShip within 2 minutes\. The run keeps going: http/);
+      const lines = fs.readFileSync(record, "utf8").trim().split("\n");
+      const exit = Number(lines.find((l) => l.endsWith(" EXIT")).split(" ")[0]);
+      assert.ok(exit >= 120_000 && exit <= 121_000, `action finished at ${exit} ms; budget is 120000`);
     } finally {
-      await ok.close();
-    }
-  });
-
-  check("failed run with no verdict warns 'failed', sets no verdict", async () => {
-    const ok = await mockOkship({
-      post: [{ status: 202, body: accepted }],
-      poll: [{ status: 200, body: { id: RUN_ID, status: "failed", complete: true, overall_result: null } }],
-    });
-    try {
-      const r = await runAction({ base: ok.base });
-      assert.equal(r.code, 0, r.stdout);
-      assert.equal(r.outputs.verdict, undefined);
-      assert.match(r.stdout, /::warning::.*failed before OKShip returned a verdict/);
-    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
       await ok.close();
     }
   });
 
   check("503 admission_busy with Retry-After 1 is retried after ~1s, then succeeds", async () => {
     const busy = { status: 503, headers: { "retry-after": "1" }, body: { error: "admission_busy", message: "busy" } };
-    const ok = await mockOkship({ post: [busy, { status: 202, body: accepted }], poll: [terminal("pass")] });
+    const ok = await mockOkship({ post: [busy, { status: 202, body: accepted }], poll: [finished("pass", "pass")] });
     try {
       const r = await runAction({ base: ok.base });
       assert.equal(r.code, 0, r.stdout);
@@ -233,7 +371,7 @@ describe("okship run-action", { concurrency: true }, () => {
 
   check("503 admission_busy with Retry-After 300 waits 60s (the cap), not 300s", async () => {
     const busy = { status: 503, headers: { "retry-after": "300" }, body: { error: "admission_busy" } };
-    const ok = await mockOkship({ post: [busy, { status: 202, body: accepted }], poll: [terminal("pass")] });
+    const ok = await mockOkship({ post: [busy, { status: 202, body: accepted }], poll: [finished("pass", "pass")] });
     try {
       const r = await runAction({ base: ok.base });
       assert.equal(r.code, 0, r.stdout);
@@ -248,7 +386,7 @@ describe("okship run-action", { concurrency: true }, () => {
 
   check("503 admission_busy is retried at most 3 times, then fails the step", async () => {
     const busy = { status: 503, headers: { "retry-after": "0" }, body: { error: "admission_busy" } };
-    const ok = await mockOkship({ post: [busy], poll: [terminal("pass")] });
+    const ok = await mockOkship({ post: [busy], poll: [finished("pass", "pass")] });
     try {
       const r = await runAction({ base: ok.base });
       assert.equal(r.code, 1, r.stdout);
@@ -260,7 +398,7 @@ describe("okship run-action", { concurrency: true }, () => {
   });
 
   check("500 on POST is NOT retried and fails the step", async () => {
-    const ok = await mockOkship({ post: [{ status: 500, body: { error: "internal" } }], poll: [terminal("pass")] });
+    const ok = await mockOkship({ post: [{ status: 500, body: { error: "internal" } }], poll: [finished("pass", "pass")] });
     try {
       const r = await runAction({ base: ok.base });
       assert.equal(r.code, 1, r.stdout);
@@ -275,7 +413,7 @@ describe("okship run-action", { concurrency: true }, () => {
   check("503 that is NOT admission_busy is NOT retried", async () => {
     const ok = await mockOkship({
       post: [{ status: 503, headers: { "retry-after": "1" }, body: { error: "unavailable" } }],
-      poll: [terminal("pass")],
+      poll: [finished("pass", "pass")],
     });
     try {
       const r = await runAction({ base: ok.base });
@@ -287,7 +425,7 @@ describe("okship run-action", { concurrency: true }, () => {
   });
 
   check("connection dropped after the POST was received is NOT retried", async () => {
-    const ok = await mockOkship({ post: [{ drop: true }, { status: 202, body: accepted }], poll: [terminal("pass")] });
+    const ok = await mockOkship({ post: [{ drop: true }, { status: 202, body: accepted }], poll: [finished("pass", "pass")] });
     try {
       const r = await runAction({ base: ok.base });
       assert.equal(r.code, 1, r.stdout);
@@ -299,8 +437,8 @@ describe("okship run-action", { concurrency: true }, () => {
     }
   });
 
-  check("404 during poll fails the step", async () => {
-    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [{ status: 404, body: { error: "not_found" } }] });
+  check("404 run_not_found during poll fails the step", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [{ status: 404, body: { error: "run_not_found" } }] });
     try {
       const r = await runAction({ base: ok.base });
       assert.equal(r.code, 1, r.stdout);
@@ -325,17 +463,17 @@ describe("okship run-action", { concurrency: true }, () => {
     }
   });
 
-  check("deadline: no request starts after the 30-minute budget, and the step ends with the timeout warning", async () => {
+  check("deadline: no request starts after the 30-minute budget, and the step FAILS with the timeout message", async () => {
     const ok = await mockOkship({
       post: [{ status: 202, body: accepted }],
-      poll: [{ status: 200, body: { id: RUN_ID, status: "pass1_running", complete: false } }],
+      poll: [inFlightRun()],
     });
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "okship-run-action-clock-"));
     const record = path.join(dir, "requests");
     try {
       const r = await runAction({ base: ok.base, nodeArgs: ["--require", FAST_CLOCK], extraEnv: { FETCH_RECORD_PATH: record } });
-      assert.equal(r.code, 0, r.stdout);
-      assert.match(r.stdout, /::warning::Polling timeout reached after 30 minutes/);
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /::error::No answer from OKShip within 30 minutes\. The run keeps going: http/);
       const lines = fs.readFileSync(record, "utf8").trim().split("\n");
       const gets = lines.filter((l) => / GET http/.test(l));
       assert.ok(gets.length > 5, `only ${gets.length} polls recorded`);
@@ -355,7 +493,7 @@ describe("okship run-action", { concurrency: true }, () => {
     ["a key that triggers fetch's header error (carriage return)", "ok_live_header\rbreaker_secret_value"],
   ]) {
     check(`${label} appears in no output, stdout or stderr`, async () => {
-      const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [terminal("pass")] });
+      const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [finished("pass", "pass")] });
       try {
         const r = await runAction({ base: ok.base, apiKey: key });
         assert.equal(r.code, 1, r.stdout); // the header is invalid, so the POST never leaves
@@ -380,7 +518,7 @@ describe("okship run-action", { concurrency: true }, () => {
       const script = [
         { status: 202, body: accepted },
         { status: 500, body: { error: pieces[0] } },
-        { status: 200, body: { id: RUN_ID, status: "complete", complete: true, overall_result: pieces[1] } },
+        { status: 200, body: { id: { value: RUN_ID }, status: { value: "complete" }, overall_result: { value: pieces[1] }, scenarios: [] } },
       ];
       const r = await runAction({
         base: "http://127.0.0.1:9",
@@ -407,7 +545,7 @@ describe("okship run-action", { concurrency: true }, () => {
   const SCALE = 20;
   const BUDGET = 30 * 60 * 1000;
   const ALLOW = 1000;
-  const inFlight = { status: 200, body: { id: RUN_ID, status: "pass1_running", complete: false } };
+  const inFlight = inFlightRun();
   // Answered only after 5 s REAL, far beyond any abort timer at this scale
   // (15 s / 20 = 750 ms), so the action's own timer always ends the request.
   const heldPoll = { ...inFlight, delayMs: 5000 };
@@ -438,8 +576,8 @@ describe("okship run-action", { concurrency: true }, () => {
     // Every poll answered at once: polls at 10, 30, 70, 130, ... 1750 s. The
     // last sleep starts with 50 s left; unclamped, its 60 s would end at 1810 s.
     const { r, lines } = await clockRun(() => inFlight);
-    assert.equal(r.code, 0, r.stdout);
-    assert.match(r.stdout, /::warning::Polling timeout reached after 30 minutes/);
+    assert.equal(r.code, 1, r.stdout);
+    assert.match(r.stdout, /::error::No answer from OKShip within 30 minutes/);
     const last = Math.max(...gets(lines).map((l) => l.t));
     assert.equal(last, BUDGET - 50_000, `last poll started at ${last} ms`);
     const exit = exitAt(lines);
@@ -455,8 +593,8 @@ describe("okship run-action", { concurrency: true }, () => {
       const n = i++;
       return (n >= 1 && n <= 3) || t >= BUDGET - 20_000 ? heldPoll : inFlight;
     });
-    assert.equal(r.code, 0, r.stdout);
-    assert.match(r.stdout, /::warning::Polling timeout reached after 30 minutes/);
+    assert.equal(r.code, 1, r.stdout);
+    assert.match(r.stdout, /::error::No answer from OKShip within 30 minutes/);
     const near = gets(lines).filter((l) => l.t >= BUDGET - 20_000);
     assert.deepEqual(near.map((l) => l.t), [BUDGET - 5000], "expected one held poll, 5 s before the deadline");
     const aborts = lines.filter((l) => l.what === "ERROR GET").map((l) => l.t);

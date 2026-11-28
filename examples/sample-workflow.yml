@@ -1,7 +1,7 @@
 # Example workflow for okship-dev/run-action
 #
 # This workflow triggers an OKShip evidence-generation run on every push to
-# main, waits for completion, and gates the build on the verdict.
+# main, waits for the result, and fails the job if a scenario didn't work.
 #
 # Requirements:
 #   - Your OKShip organisation has its own Anthropic key saved and a connected
@@ -25,20 +25,17 @@ jobs:
   okship:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger OKShip evidence-generation run
+      - name: Run OKShip and wait for the result
         id: okship_run
         uses: okship-dev/run-action@v0.1.0
         with:
           api_key: ${{ secrets.OKSHIP_API_KEY }}
           app_id: <your-app-uuid>
-          # The gate below needs a verdict, so keep waiting for completion.
-          wait_for_completion: true
-
-      # Stops the build on any verdict other than pass, and on no verdict at
-      # all (run failed, cancelled, verdict withheld, or polling timed out).
-      - name: Stop the build unless every goal passed
-        if: steps.okship_run.outputs.verdict != 'pass'
-        run: |
-          echo "OKShip verdict: ${{ steps.okship_run.outputs.verdict || 'no verdict' }}"
-          echo "Review the run: ${{ steps.okship_run.outputs.run_url }}"
-          exit 1
+          # Wait for the result and fail this job if a scenario didn't work.
+          # The key needs the Read scope as well as Start runs.
+          wait: true
+          # Also fail this job when a scenario came back not sure, or there is
+          # no result. Default false: a warning, and the job passes.
+          fail-on-not-sure: false
+          # The job fails if there is no answer in this many minutes.
+          timeout-minutes: 30

@@ -1,5 +1,5 @@
 name: 'OKShip Run'
-description: 'Trigger an OKShip evidence-generation run from CI. Optionally wait for the run to complete and surface the verdict.'
+description: 'Start an OKShip run from CI. Optionally wait for the result and fail the job if a scenario did not work.'
 author: 'okship-dev'
 
 branding:
@@ -8,7 +8,7 @@ branding:
 
 inputs:
   api_key:
-    description: 'OKShip API key. Generate one in your OKShip dashboard and store in repo secrets (e.g. secrets.OKSHIP_API_KEY).'
+    description: 'OKShip API key. Generate one in your OKShip dashboard and store in repo secrets (e.g. secrets.OKSHIP_API_KEY). It needs the Start runs scope, and also the Read scope when wait is true.'
     required: true
   app_id:
     description: 'OKShip app UUID to run scenarios against.'
@@ -16,10 +16,18 @@ inputs:
   scenarios:
     description: 'Optional comma-separated scenario UUIDs. Defaults to all scenarios on the app.'
     required: false
-  wait_for_completion:
-    description: 'If true (default), poll until the run reaches a terminal state and emit verdict. If false, return immediately after the run is enqueued. Long-running scenarios may hit the 30-minute polling timeout — the action will exit successfully with run_id and run_url set but verdict empty in that case.'
+  wait:
+    description: 'If true, wait for the result and fail the job if any scenario did not work. If false (default), the step only starts the run and finishes. Waiting reads the run through the OKShip read API, so the key also needs the Read scope.'
     required: false
-    default: 'true'
+    default: 'false'
+  fail-on-not-sure:
+    description: 'Only with wait. If true, also fail the job when a scenario came back not sure, or when there is no result (the run could not finish, or its result is withheld). Default false: a warning, and the job passes.'
+    required: false
+    default: 'false'
+  timeout-minutes:
+    description: 'Only with wait. How long to wait for the result, in whole minutes from 1 to 360. Default 30. When it runs out the job fails; the run keeps going.'
+    required: false
+    default: '30'
   okship_api_base:
     description: 'OKShip API base URL. Defaults to https://okship.dev. Set it only to point the action at a different OKShip deployment.'
     required: false
@@ -31,7 +39,7 @@ outputs:
   run_url:
     description: 'Direct link to the run in the OKShip dashboard. Always set after a successful trigger.'
   verdict:
-    description: 'Run outcome: pass | fail | mixed | ambiguous. Only set when wait_for_completion=true AND the run reached a terminal state with overall_result computed.'
+    description: 'Run outcome: pass | fail | mixed | ambiguous. Only set when wait is true AND the run finished with a verdict OKShip returned. The job itself passes or fails on the scenario results, not on this value.'
 
 runs:
   using: 'node24'
