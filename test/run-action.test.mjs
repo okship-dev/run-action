@@ -96,10 +96,12 @@ function runAction({ base, apiKey = API_KEY, extraEnv = {}, nodeArgs = [] }) {
     PATH: process.env.PATH,
     SystemRoot: process.env.SystemRoot ?? "",
     GITHUB_OUTPUT: outputFile,
-    INPUT_API_KEY: apiKey,
-    INPUT_APP_ID: APP_ID,
+    // The runner passes input "api-key" as INPUT_API-KEY: it upper-cases the name
+    // and replaces spaces only, so a hyphen stays a hyphen.
+    "INPUT_API-KEY": apiKey,
+    "INPUT_APP-ID": APP_ID,
     INPUT_WAIT: "true",
-    ...(base ? { INPUT_OKSHIP_API_BASE: base } : {}),
+    ...(base ? { "INPUT_OKSHIP-API-BASE": base } : {}),
     ...extraEnv,
   };
   return new Promise((resolve) => {
@@ -448,7 +450,7 @@ describe("okship run-action", { concurrency: true }, () => {
     }
   });
 
-  check("no okship_api_base input uses https://okship.dev", async () => {
+  check("no okship-api-base input uses https://okship.dev", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "okship-run-action-rec-"));
     const record = path.join(dir, "urls");
     try {
@@ -603,5 +605,136 @@ describe("okship run-action", { concurrency: true }, () => {
     assert.ok(lastAbort >= BUDGET && lastAbort <= BUDGET + ALLOW, `held poll aborted at ${lastAbort} ms; budget is ${BUDGET}`);
     const exit = exitAt(lines);
     assert.ok(exit >= BUDGET && exit <= BUDGET + ALLOW, `action finished at ${exit} ms; budget is ${BUDGET}`);
+  });
+
+  // ── s140 pre-tag fixes ──
+  // Renamed inputs: the hyphenated names are read, the old underscore names are not.
+  check("renamed inputs: api-key, app-id and okship-api-base are read (POST to that base, with that key and app)", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [finished("pass")] });
+    try {
+      const r = await runAction({ base: ok.base });
+      assert.equal(r.code, 0, r.stdout);
+      assert.equal(ok.posted().length, 1, "okship-api-base was not used");
+      assert.equal(ok.posted()[0].headers["x-api-key"], API_KEY);
+      assert.deepEqual(JSON.parse(ok.posted()[0].body), { app_id: APP_ID });
+      assertNoKey(r);
+    } finally {
+      await ok.close();
+    }
+  });
+
+  check("old underscore name api_key is NOT read: api_key and app_id alone fail as missing api-key, before any request", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [finished("pass")] });
+    try {
+      const r = await runAction({
+        base: ok.base,
+        extraEnv: { "INPUT_API-KEY": "", "INPUT_APP-ID": "", INPUT_API_KEY: API_KEY, INPUT_APP_ID: APP_ID },
+      });
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /::error::Input required and not supplied: api-key/);
+      assert.equal(ok.requests.length, 0);
+    } finally {
+      await ok.close();
+    }
+  });
+
+  check("old underscore name app_id is NOT read: app-id missing fails before any request", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [finished("pass")] });
+    try {
+      const r = await runAction({ base: ok.base, extraEnv: { "INPUT_APP-ID": "", INPUT_APP_ID: APP_ID } });
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /::error::Input required and not supplied: app-id/);
+      assert.equal(ok.requests.length, 0);
+      assertNoKey(r);
+    } finally {
+      await ok.close();
+    }
+  });
+
+  check("old underscore name okship_api_base is NOT read: the default base is used", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "okship-run-action-rec-"));
+    const record = path.join(dir, "urls");
+    try {
+      const r = await runAction({
+        base: null,
+        nodeArgs: ["--require", RECORDER],
+        extraEnv: { FETCH_RECORD_PATH: record, INPUT_OKSHIP_API_BASE: "http://127.0.0.1:9" },
+      });
+      assert.deepEqual(fs.readFileSync(record, "utf8").trim().split("\n"), ["https://okship.dev/api/runs"]);
+      assert.equal(r.code, 1, r.stdout);
+      assertNoKey(r);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // OKShip ruling 129: exact header name (case-insensitive on the wire) and exact value.
+  check("source header: X-OKShip-Source: github-actions on the POST and on every poll", async () => {
+    const { r, ok, gets } = await waitRun([inFlightRun(), inFlightRun("pass2_running"), finished("pass", "pass")]);
+    assert.equal(r.code, 0, r.stdout);
+    const all = ok.requests;
+    assert.equal(all.filter((q) => q.method === "POST").length, 1);
+    assert.equal(gets.length, 3);
+    for (const q of all) {
+      assert.equal(q.headers["x-okship-source"], "github-actions", `${q.method} ${q.url} lacked the source header`);
+    }
+  });
+
+  check("source header: also sent on each admission_busy retry", async () => {
+    const busy = { status: 503, headers: { "retry-after": "0" }, body: { error: "admission_busy" } };
+    const ok = await mockOkship({ post: [busy, { status: 202, body: accepted }], poll: [finished("pass")] });
+    try {
+      const r = await runAction({ base: ok.base });
+      assert.equal(r.code, 0, r.stdout);
+      assert.equal(ok.posted().length, 2);
+      for (const q of ok.requests) assert.equal(q.headers["x-okship-source"], "github-actions");
+    } finally {
+      await ok.close();
+    }
+  });
+
+  // The group input (OKShip owner ruling 152), ported from cloud/s139-ci-groups (4de7d36).
+  check("group: the POST carries the group name and no scenario_ids, then waits for the result", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [inFlightRun(), finished("pass", "pass")] });
+    try {
+      const r = await runAction({ base: ok.base, extraEnv: { INPUT_GROUP: "Release checks" } });
+      assert.equal(r.code, 0, r.stdout);
+      assert.equal(ok.posted().length, 1);
+      assert.deepEqual(JSON.parse(ok.posted()[0].body), { app_id: APP_ID, group: "Release checks" });
+      assert.equal(ok.requests.filter((q) => q.method === "GET").length, 2);
+      assertNoKey(r);
+    } finally {
+      await ok.close();
+    }
+  });
+
+  check("no group input: the POST carries no group key", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: accepted }], poll: [finished("pass")] });
+    try {
+      const r = await runAction({ base: ok.base, extraEnv: { INPUT_GROUP: "" } });
+      assert.equal(r.code, 0, r.stdout);
+      assert.deepEqual(JSON.parse(ok.posted()[0].body), { app_id: APP_ID });
+    } finally {
+      await ok.close();
+    }
+  });
+
+  check("group: a 400 unknown_group fails the step, names the code, and never polls", async () => {
+    const message = 'This app has no scenario group named "Nope". Check the name on the app\'s page, under By group.';
+    const ok = await mockOkship({
+      post: [{ status: 400, body: { error: "unknown_group", group: "Nope", message } }],
+      poll: [finished("pass")],
+    });
+    try {
+      const r = await runAction({ base: ok.base, extraEnv: { INPUT_GROUP: "Nope" } });
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /::error::POST .*\/api\/runs returned 400: unknown_group/);
+      assert.equal(ok.posted().length, 1, "a refusal is not retried");
+      assert.equal(ok.requests.filter((q) => q.method === "GET").length, 0);
+      assert.equal(r.outputs.run_id, undefined);
+      assertNoKey(r);
+    } finally {
+      await ok.close();
+    }
   });
 });

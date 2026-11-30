@@ -29,8 +29,8 @@ jobs:
         id: okship_run
         uses: okship-dev/run-action@v0.1.0
         with:
-          api_key: ${{ secrets.OKSHIP_API_KEY }}
-          app_id: <your-app-uuid>
+          api-key: ${{ secrets.OKSHIP_API_KEY }}
+          app-id: <your-app-uuid>
           # Wait for the result and fail this job if a scenario didn't work.
           # The key needs the Read scope as well as Start runs.
           wait: true

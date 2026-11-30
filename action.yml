@@ -7,14 +7,17 @@ branding:
   color: 'green'
 
 inputs:
-  api_key:
+  api-key:
     description: 'OKShip API key. Generate one in your OKShip dashboard and store in repo secrets (e.g. secrets.OKSHIP_API_KEY). It needs the Start runs scope, and also the Read scope when wait is true.'
     required: true
-  app_id:
+  app-id:
     description: 'OKShip app UUID to run scenarios against.'
     required: true
   scenarios:
-    description: 'Optional comma-separated scenario UUIDs. Defaults to all scenarios on the app.'
+    description: 'Optional comma-separated scenario UUIDs. Leave it and group empty to run the app''s Everyday tests. Do not set it together with group.'
+    required: false
+  group:
+    description: 'Optional name of one of the app''s scenario groups. OKShip runs the group''s scenarios as they are when the run starts. Do not set it together with scenarios.'
     required: false
   wait:
     description: 'If true, wait for the result and fail the job if any scenario did not work. If false (default), the step only starts the run and finishes. Waiting reads the run through the OKShip read API, so the key also needs the Read scope.'
@@ -28,7 +31,7 @@ inputs:
     description: 'Only with wait. How long to wait for the result, in whole minutes from 1 to 360. Default 30. When it runs out the job fails; the run keeps going.'
     required: false
     default: '30'
-  okship_api_base:
+  okship-api-base:
     description: 'OKShip API base URL. Defaults to https://okship.dev. Set it only to point the action at a different OKShip deployment.'
     required: false
     default: 'https://okship.dev'

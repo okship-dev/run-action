@@ -17,13 +17,13 @@ jobs:
     steps:
       - uses: okship-dev/run-action@v0.1.0
         with:
-          api_key: ${{ secrets.OKSHIP_API_KEY }}
-          app_id: <your-app-uuid>
+          api-key: ${{ secrets.OKSHIP_API_KEY }}
+          app-id: <your-app-uuid>
 ```
 
 ## What it does
 
-The action posts to OKShip's `/api/runs` endpoint with the supplied app and (optional) scenarios. By default it stops there: a green step means OKShip accepted the run, not that the scenarios worked.
+The action posts to OKShip's `/api/runs` endpoint with the supplied app and (optional) scenarios or scenario group. With neither, OKShip runs the app's Everyday tests. By default it stops there: a green step means OKShip accepted the run, not that the scenarios worked.
 
 With `wait: true`, it then reads the run through OKShip's read API (`GET /api/runs/<id>`, with the same API key) until the run finishes (`complete`, `failed`, or `cancelled`), and passes or fails the job on the result:
 
@@ -37,13 +37,14 @@ With `wait: true`, it then reads the run through OKShip's read API (`GET /api/ru
 
 | Name | Required | Default | Description |
 |---|---|---|---|
-| `api_key` | yes | — | OKShip API key. An organisation owner generates one in the OKShip dashboard under Settings → API keys. Store it in repo secrets. |
-| `app_id` | yes | — | OKShip app UUID to run scenarios against. |
-| `scenarios` | no | (all) | Comma-separated scenario UUIDs. Defaults to all scenarios on the app. |
+| `api-key` | yes | — | OKShip API key. An organisation owner generates one in the OKShip dashboard under Settings → API keys. Store it in repo secrets. |
+| `app-id` | yes | — | OKShip app UUID to run scenarios against. |
+| `scenarios` | no | (the app's Everyday tests) | Comma-separated scenario UUIDs. Leave it and `group` empty to run the app's Everyday tests. Do not set it together with `group`. |
+| `group` | no | — | The name of one of the app's scenario groups, exactly as it appears on the app's page under By group (capital letters count). OKShip runs the group's scenarios as they are when the run starts, so adding a scenario to the group adds it to the next run. Do not set it together with `scenarios`. |
 | `wait` | no | `false` | If `true`, wait for the result and fail the job if any scenario didn't work. If `false`, the step only starts the run. Waiting needs a key with the **Read** scope as well as **Start runs**. |
 | `fail-on-not-sure` | no | `false` | Only with `wait`. If `true`, also fail the job when a scenario came back not sure, or when there is no result. |
 | `timeout-minutes` | no | `30` | Only with `wait`. How long to wait, in whole minutes from 1 to 360. When it runs out, the job fails. |
-| `okship_api_base` | no | `https://okship.dev` | OKShip API base URL. Set it only to point the action at a different OKShip deployment. |
+| `okship-api-base` | no | `https://okship.dev` | OKShip API base URL. Set it only to point the action at a different OKShip deployment. |
 
 ## Outputs
 
@@ -84,11 +85,15 @@ These are the errors `POST /api/runs` can return to this action. The error code 
 | `invalid_api_key` | 401 | The API key is malformed, revoked, or doesn't match an active key. | Have an organisation owner create a new key under Settings → API keys, then update the repo secret. |
 | `api_key_creator_not_member` | 403 | The person who created the API key is no longer a member of the organisation. | Have a current organisation owner create a new key, then update the repo secret. |
 | `insufficient_role` | 403 | The person who created the API key no longer has a role that can start runs. The key acts with its creator's current role, and starting a run needs `editor` or above. | Give that member back a role of `editor` or above, or have a current organisation owner create a new key. Only owners can create API keys. |
-| `invalid_app_id` | 400 | `app_id` isn't a well-formed UUID. | Copy the app's UUID from your OKShip dashboard. |
+| `invalid_app_id` | 400 | `app-id` isn't a well-formed UUID. | Copy the app's UUID from your OKShip dashboard. |
 | `invalid_scenario_ids` | 400 | One of the `scenarios` values isn't a well-formed UUID. One bad ID refuses the whole request. | Check the `scenarios` input. |
-| `app_not_found` | 404 | `app_id` doesn't exist or doesn't belong to your organisation. | Verify the UUID via your OKShip dashboard. |
+| `app_not_found` | 404 | `app-id` doesn't exist or doesn't belong to your organisation. | Verify the UUID via your OKShip dashboard. |
 | `scenario_not_in_app` | 400 | One or more of the `scenarios` you supplied aren't on this app. | Check the `scenarios` input against the app's scenarios. |
-| `no_scenarios` | 422 | The app has no scenarios. | Add scenarios to the app. |
+| `scenarios_conflict` | 400 | Both `scenarios` and `group` are set. | Set one of them. |
+| `invalid_group` | 400 | `group` isn't a usable group name. | Set `group` to the name of one of the app's scenario groups. |
+| `unknown_group` | 400 | The app has no scenario group with that name. The match is exact, capital letters included. A group that was renamed or deleted after the workflow was written is the usual cause. | Check the name on the app's page, under By group. |
+| `group_empty` | 400 | The group has no scenarios in it. | Add scenarios to the group, or use the `scenarios` input. |
+| `no_scenarios` | 422 | There are no scenarios to run. With `scenarios` and `group` both empty, OKShip runs the app's Everyday tests, and this app has none. | On the app's page, switch on **Include in Everyday tests** for at least one scenario, or set `scenarios` or `group`. |
 | `target_auth_host_mismatch` | 409 | A connection attached to the app or a scenario is for a different host than the app's URL. | Correct the app's URL or the connection. |
 | `password_connections_manual_only` | 409 | The app or a scenario uses a password connection, and those runs can only be started from the dashboard. | Start this run from the dashboard, or detach the connection. |
 | `session_connections_disabled` | 409 | The app or a scenario uses a saved browser session connection, which isn't available. | Detach the connection. |
@@ -115,8 +120,8 @@ Turn on `wait`. The step itself then fails when a scenario didn't work, so no ex
 - uses: okship-dev/run-action@v0.1.0
   id: okship_run
   with:
-    api_key: ${{ secrets.OKSHIP_API_KEY }}
-    app_id: <your-app-uuid>
+    api-key: ${{ secrets.OKSHIP_API_KEY }}
+    app-id: <your-app-uuid>
     wait: true
     # Optional: also fail on "not sure" or on no result.
     fail-on-not-sure: false

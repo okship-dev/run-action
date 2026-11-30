@@ -28,6 +28,14 @@ const DEFAULT_API_BASE = "https://okship.dev";
 
 const USER_AGENT = `okship-run-action/${pkg.version}`;
 
+// OKShip owner ruling 129: a run whose POST carries X-OKShip-Source with EXACTLY
+// this value (no trimming, no case folding) is recorded as started from GitHub
+// Actions, and the dashboard's Actor column says so (app/api/runs/route.ts in the
+// OKShip repo). Sent on every request, the poll included, so every request this
+// action makes says where it came from.
+const SOURCE_HEADER = "X-OKShip-Source";
+const SOURCE_VALUE = "github-actions";
+
 // ── Wire types ────────────────────────────────────────────────
 // Every value of OKShip's OverallOutcome enum (prisma/schema.prisma).
 const VERDICTS = ["pass", "fail", "ambiguous", "mixed"] as const;
@@ -289,15 +297,18 @@ function timeoutMinutesInput(): number {
 async function run(): Promise<void> {
   const startedAt = Date.now();
 
-  const apiKey = core.getInput("api_key", { required: true });
+  // Input names are hyphenated throughout (s140 owner ruling, before the first
+  // tag). The old underscore names are NOT read: no tag ever shipped them.
+  const apiKey = core.getInput("api-key", { required: true });
   addSecret(apiKey);
-  const appId = core.getInput("app_id", { required: true });
+  const appId = core.getInput("app-id", { required: true });
   const scenariosRaw = core.getInput("scenarios");
+  const group = core.getInput("group");
   // OPT-IN (OKShip ruling 123 / C1): off, the step only starts the run.
   const wait = booleanInput("wait", false);
   const failOnNotSure = booleanInput("fail-on-not-sure", false);
   const timeoutMinutes = timeoutMinutesInput();
-  const apiBaseRaw = core.getInput("okship_api_base") || DEFAULT_API_BASE;
+  const apiBaseRaw = core.getInput("okship-api-base") || DEFAULT_API_BASE;
   const apiBase = apiBaseRaw.replace(/\/+$/, "");
   const deadline = startedAt + timeoutMinutes * 60 * 1000;
 
@@ -308,11 +319,24 @@ async function run(): Promise<void> {
       .map((s) => s.trim())
       .filter(Boolean);
   }
+  // Passed through as the group's NAME (OKShip owner ruling 152). OKShip resolves it
+  // to the group's current scenarios when the run starts, and refuses a request that
+  // also names scenarios (400 scenarios_conflict), so the action does not
+  // second-guess either rule.
+  if (group) {
+    triggerBody.group = group;
+  }
+
+  const requestHeaders = {
+    "X-API-Key": apiKey,
+    "User-Agent": USER_AGENT,
+    [SOURCE_HEADER]: SOURCE_VALUE,
+  };
 
   const trigger = await triggerRun(
     `${apiBase}/api/runs`,
     triggerBody,
-    { "X-API-Key": apiKey, "User-Agent": USER_AGENT },
+    requestHeaders,
     deadline,
     timeoutMinutes,
   );
@@ -348,7 +372,7 @@ async function run(): Promise<void> {
     try {
       read = await getJson<ReadRun>(
         `${apiBase}/api/runs/${trigger.run_id}`,
-        { "X-API-Key": apiKey, "User-Agent": USER_AGENT },
+        requestHeaders,
         Math.min(POLL_TIMEOUT_MS, remaining),
       );
     } catch (err) {
