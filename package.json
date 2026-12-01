@@ -2,7 +2,7 @@
   "name": "@okship/run-action",
   "version": "0.1.0",
   "private": true,
-  "description": "OKShip GitHub Action — trigger evidence-generation runs from CI.",
+  "description": "OKShip GitHub Action — start OKShip runs from CI.",
   "author": "okship-dev",
   "license": "MIT",
   "main": "dist/index.js",

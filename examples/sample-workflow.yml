@@ -1,6 +1,6 @@
 # Example workflow for okship-dev/run-action
 #
-# This workflow triggers an OKShip evidence-generation run on every push to
+# This workflow starts an OKShip run from CI on every push to
 # main, waits for the result, and fails the job if a scenario didn't work.
 #
 # Requirements:

@@ -1,6 +1,6 @@
 # OKShip Run Action
 
-Official GitHub Action for OKShip — trigger evidence-generation runs from CI.
+Start OKShip runs from CI with the official OKShip GitHub Action.
 
 ## Requirements
 
