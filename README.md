@@ -27,7 +27,7 @@ The action posts to OKShip's `/api/runs` endpoint with the supplied app and (opt
 
 With `wait: true`, it then reads the run through OKShip's read API (`GET /api/runs/<id>`, with the same API key) until the run finishes (`complete`, `failed`, or `cancelled`), and passes or fails the job on the result:
 
-- **Any scenario didn't work:** the job fails, and the log names the scenarios.
+- **Any scenario didn't work:** the job fails, and the log names the scenarios. This holds even if the run then failed or was cancelled.
 - **No scenario failed, but one came back not sure:** a warning, and the job passes. Set `fail-on-not-sure: true` to fail it instead.
 - **No result at all** (the run failed or was cancelled before it could check, or OKShip is withholding the result): treated like not sure.
 - **Every scenario worked:** the job passes.
@@ -67,10 +67,10 @@ No verdict at all is also possible: the run failed, the run was cancelled, OKShi
 
 - **Polling cadence:** 10s initial delay, exponential backoff up to 60s cap, within `timeout-minutes` (default 30). The budget includes starting the run.
 - **Timeout:** If the run hasn't finished within `timeout-minutes`, the step fails with `run_id` and `run_url` set. `verdict` is not set. The run keeps going; check the dashboard link.
-- **Trigger failures:** Non-2xx response from `POST /api/runs` fails the workflow step. The one exception is `503 admission_busy`, below.
+- **Trigger failures:** Non-2xx response from `POST /api/runs` fails the workflow step. The one exception is `503 admission_busy`, below. A 2xx answer whose `run_id` is not a UUID also fails the step, before any output is set; the message does not repeat the value.
 - **Busy retry:** If OKShip answers `503 admission_busy` (it is starting another run for your organisation and created nothing), the action waits for the `Retry-After` time (at most 60s) and tries again, up to 3 times, within the `timeout-minutes` budget. Each retry is logged. No other trigger failure is retried, so a retry can never create a second run.
 - **Poll failures:** Transient errors (5xx, 429, network, timeout) retry with backoff. A refusal fails the step at once: `run_not_found`, a key without the Read scope (`insufficient_scope`), or the read API being off (see below).
-- **Enqueue warning:** If OKShip returns `warning: run_created_but_enqueue_failed`, the action sets `run_id`/`run_url` and surfaces a warning without polling. Check the dashboard for the pending run.
+- **Run created but not started:** If OKShip returns `warning: run_created_but_enqueue_failed`, the step fails, with or without `wait`, and does not poll. `run_id` and `run_url` are set. Nothing was checked.
 - **Finished without a result:** The action stops polling, leaves `verdict` unset and surfaces a warning (or, with `fail-on-not-sure: true`, fails the step) that names the reason: the run failed, the run was cancelled, or OKShip is withholding the run's result (open the run to see why).
 - **Bad input:** A `wait` or `fail-on-not-sure` that isn't `true` or `false`, or a `timeout-minutes` that isn't a whole number from 1 to 360, fails the step before any run is started.
 - **Your API key stays out of the log:** The action registers the key as a secret as soon as it reads it, and removes it from every message it writes.

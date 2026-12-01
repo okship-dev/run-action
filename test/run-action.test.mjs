@@ -737,4 +737,115 @@ describe("okship run-action", { concurrency: true }, () => {
       await ok.close();
     }
   });
+
+  // ── s140 pre-tag fixes, round 3 (R136-R138) ──
+  // R136: any scenario with result fail fails the job, whatever the run status.
+  // Not-sure handling applies only when no scenario failed.
+  for (const status of ["cancelled", "failed"]) {
+    check(`R136: a ${status} run with a fail scenario fails the job with fail-on-not-sure false`, async () => {
+      const poll = readRun(status, {
+        overall_result: fact("mixed", "model"),
+        scenarios: [
+          { label: fact("Sign up", "customer"), result: fact("pass", "model") },
+          { label: fact("Checkout", "customer"), result: fact("fail", "model") },
+        ],
+      });
+      const { r } = await waitRun([poll], { "INPUT_FAIL-ON-NOT-SURE": "false" });
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /Didn't work: Checkout/);
+      assert.match(r.stdout, /::error::1 of 2 scenarios didn't work\. Run: http/);
+      assert.doesNotMatch(r.stdout, /there is no result/);
+      assertNoKey(r);
+    });
+  }
+
+  check("R136: a cancelled run whose scenarios are only not sure still follows fail-on-not-sure", async () => {
+    const poll = readRun("cancelled", {
+      overall_result: fact("ambiguous", "model"),
+      scenarios: [{ label: fact("Sign up", "customer"), result: fact("ambiguous", "model") }],
+    });
+    const off = await waitRun([poll]);
+    assert.equal(off.r.code, 0, off.r.stdout);
+    assert.match(off.r.stdout, /::warning::/);
+    assert.doesNotMatch(off.r.stdout, /::error::/);
+    const on = await waitRun([poll], { "INPUT_FAIL-ON-NOT-SURE": "true" });
+    assert.equal(on.r.code, 1, on.r.stdout);
+  });
+
+  // R137: run_created_but_enqueue_failed fails the job, whatever wait says.
+  const ENQUEUE_FAILED = "OKShip couldn't start this run because of a problem on our side. Nothing was checked.";
+  for (const extraEnv of [
+    { INPUT_WAIT: "false" },
+    { INPUT_WAIT: "true", "INPUT_FAIL-ON-NOT-SURE": "true" },
+    { INPUT_WAIT: "true", "INPUT_FAIL-ON-NOT-SURE": "false" },
+  ]) {
+    check(`R137: run_created_but_enqueue_failed fails the job (${JSON.stringify(extraEnv)}), and never polls`, async () => {
+      const ok = await mockOkship({
+        post: [{ status: 202, body: { ...accepted, warning: "run_created_but_enqueue_failed" } }],
+        poll: [finished("pass")],
+      });
+      try {
+        const r = await runAction({ base: ok.base, extraEnv });
+        assert.equal(r.code, 1, r.stdout);
+        assert.ok(r.stdout.includes(`::error::${ENQUEUE_FAILED}`), r.stdout);
+        assert.equal(ok.requests.filter((q) => q.method === "GET").length, 0);
+        assert.equal(r.outputs.run_id, RUN_ID, "the run exists, so run_id is still set");
+        assertNoKey(r);
+      } finally {
+        await ok.close();
+      }
+    });
+  }
+
+  // R138: run_id is validated as a UUID before it is logged, written to an
+  // output or put in a URL, and the refusal does not echo the value.
+  for (const [label, runId] of [
+    ["the API key itself", API_KEY],
+    ["a path", `../../${RUN_ID}`],
+    ["not a string", 987654321],
+    ["missing", undefined],
+  ]) {
+    check(`R138: a trigger answer whose run_id is ${label} is refused, no output written, value not echoed`, async () => {
+      const body = { ...accepted, run_id: runId };
+      if (runId === undefined) delete body.run_id;
+      const ok = await mockOkship({ post: [{ status: 202, body }], poll: [finished("pass")] });
+      try {
+        const r = await runAction({ base: ok.base });
+        assert.equal(r.code, 1, r.stdout);
+        assert.match(r.stdout, /::error::OKShip's answer has no run ID this version of the action recognises\./);
+        assert.equal(r.outputText, "", "something was written to GITHUB_OUTPUT");
+        assert.equal(ok.requests.filter((q) => q.method === "GET").length, 0);
+        if (runId !== undefined) {
+          const visible = r.stdoutOnly.split(/\r?\n/).filter((l) => !l.startsWith("::add-mask::")).join("\n");
+          assert.ok(!visible.includes(String(runId)) && !r.stderr.includes(String(runId)), "the run_id value was echoed");
+        }
+        assertNoKey(r);
+      } finally {
+        await ok.close();
+      }
+    });
+  }
+
+  check("R138: an empty trigger body is refused the same way", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, raw: null }], poll: [finished("pass")] });
+    try {
+      const r = await runAction({ base: ok.base });
+      assert.equal(r.code, 1, r.stdout);
+      assert.match(r.stdout, /::error::OKShip's answer has no run ID this version of the action recognises\./);
+      assert.equal(r.outputText, "");
+    } finally {
+      await ok.close();
+    }
+  });
+
+  check("R138: an upper-case UUID run_id is accepted", async () => {
+    const ok = await mockOkship({ post: [{ status: 202, body: { ...accepted, run_id: RUN_ID.toUpperCase() } }], poll: [finished("pass")] });
+    try {
+      const r = await runAction({ base: ok.base, extraEnv: { INPUT_WAIT: "false" } });
+      assert.equal(r.code, 0, r.stdout);
+      assert.equal(r.outputs.run_id, RUN_ID.toUpperCase());
+    } finally {
+      await ok.close();
+    }
+  });
 });

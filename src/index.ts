@@ -71,6 +71,12 @@ interface ReadRun {
 
 const TERMINAL_STATUSES = new Set(["complete", "failed", "cancelled"]);
 
+// OKShip run ids are Postgres uuids (gen_random_uuid). The trigger answer's run_id
+// is checked against this BEFORE it is logged, written to an output or put in a
+// URL (ruling R138): a malformed answer could carry anything, the API key
+// included, and GITHUB_OUTPUT is not masked.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // A scenario's own verdict (OKShip's Outcome enum).
 const OUTCOMES = ["pass", "fail", "ambiguous"] as const;
 
@@ -341,14 +347,23 @@ async function run(): Promise<void> {
     timeoutMinutes,
   );
 
+  // The refusal never quotes the value (R138).
+  if (typeof trigger?.run_id !== "string" || !UUID_PATTERN.test(trigger.run_id)) {
+    log.fail(
+      `OKShip's answer has no run ID this version of the action recognises. ` +
+        `A run may have started: check the OKShip dashboard. Update okship-dev/run-action.`,
+    );
+    return;
+  }
+
   const runUrl = `${apiBase}/dashboard/runs/${trigger.run_id}`;
   core.setOutput("run_id", trigger.run_id);
   core.setOutput("run_url", runUrl);
 
+  // Fails the job whatever wait says (ruling R137): the run exists but nothing
+  // will check it.
   if (trigger.warning === "run_created_but_enqueue_failed") {
-    log.warning(
-      `Run ${trigger.run_id} was created but the worker queue rejected it. The run exists in 'pending' state — check the OKShip dashboard.`,
-    );
+    log.fail("OKShip couldn't start this run because of a problem on our side. Nothing was checked.");
     return;
   }
 
@@ -439,7 +454,9 @@ function readRefusal(err: unknown, apiBase: string, runId: string): string | nul
 // THE VERDICT IS READ FROM THE SCENARIOS, NOT FROM overall_result. OKShip's
 // overall_result is the one outcome every scenario shares and otherwise "mixed",
 // so a run with 36 passes and one fail is "mixed". The rule (ruling C1):
-//   - any scenario fail                  -> the job fails;
+//   - any scenario fail                  -> the job fails, WHATEVER THE RUN STATUS
+//                                           (ruling R136: a cancelled or failed run
+//                                           can still carry a fail);
 //   - otherwise any scenario not sure    -> a warning, or a failure with fail-on-not-sure;
 //   - otherwise every scenario passed    -> the job passes.
 // NO VERDICT AT ALL is treated like not sure (OKShip plan s139, R123.4): a run
@@ -462,6 +479,8 @@ function reportFinished(runId: string, runUrl: string, read: ReadRun, failOnNotS
   const status = read.status.value;
 
   if (status !== "complete") {
+    // R136: a fail fails the job before not-sure handling is considered.
+    if (Array.isArray(read.scenarios) && reportFailed(read.scenarios, runUrl)) return;
     noVerdict(`OKShip couldn't finish this run (${status}), so there is no result. Run: ${runUrl}`);
     return;
   }
@@ -490,20 +509,27 @@ function reportFinished(runId: string, runUrl: string, read: ReadRun, failOnNotS
     return;
   }
 
-  const failed = named("fail");
+  if (reportFailed(read.scenarios, runUrl)) return;
   const unsure = named("ambiguous");
-  if (failed.length > 0) {
-    log.info(`Didn't work: ${failed.join(", ")}`);
-    if (unsure.length > 0) log.info(`Not sure: ${unsure.join(", ")}`);
-    log.fail(`${failed.length} of ${total} scenarios didn't work. Run: ${runUrl}`);
-    return;
-  }
   if (unsure.length > 0) {
     log.info(`Not sure: ${unsure.join(", ")}`);
     noVerdict(`${unsure.length} of ${total} scenarios came back not sure. Run: ${runUrl}`);
     return;
   }
   log.info(`All ${total} scenarios worked. Run: ${runUrl}`);
+}
+
+// Fails the job if any scenario's result is fail, naming them; true if it did.
+function reportFailed(scenarios: NonNullable<ReadRun["scenarios"]>, runUrl: string): boolean {
+  const named = (outcome: string) =>
+    scenarios.filter((sc) => sc.result?.value === outcome).map((sc) => sc.label?.value ?? "(no label)");
+  const failed = named("fail");
+  if (failed.length === 0) return false;
+  const unsure = named("ambiguous");
+  log.info(`Didn't work: ${failed.join(", ")}`);
+  if (unsure.length > 0) log.info(`Not sure: ${unsure.join(", ")}`);
+  log.fail(`${failed.length} of ${scenarios.length} scenarios didn't work. Run: ${runUrl}`);
+  return true;
 }
 
 run().catch((err) => {
